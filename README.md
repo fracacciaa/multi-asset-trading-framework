@@ -248,10 +248,10 @@ Runs all four sleeves, then blends them with static inverse-vol capital weights 
 
 | Scenario | IS Sharpe | OOS Sharpe | OOS MDD |
 |---|---|---|---|
-| Gross (no TC) | +3.66 | +3.74 | −4.1% |
-| Scenario 1 (best TC) | +3.34 | +3.47 | −4.5% |
-| Scenario 2 (base TC) ← **production** | +2.79 | +3.03 | −5.4% |
-| Scenario 3 (worst TC) | +1.07 | +1.74 | −8.8% |
+| Gross (no TC) | +3.62 | +3.82 | −3.5% |
+| Scenario 1 (best TC) | +3.29 | +3.56 | −3.9% |
+| Scenario 2 (base TC) ← **production** | +2.72 | +3.13 | −4.9% |
+| Scenario 3 (worst TC) | +0.99 | +1.84 | −8.5% |
 
 ---
 

@@ -1774,6 +1774,139 @@ def build_eq_composite_return(
     return bt["daily_return"].rename("eq_prod")
 
 
+def compare_blend_methods(
+    is_end: str = "2020-12-31",
+    oos_start: str = "2021-01-01",
+    lookback: int = 252,
+    min_obs: int = 252,
+    ridge_lam: float = 0.01,
+    vol_target: float = SIGNAL_VOL_TARGET,
+    signals_dir: str | None = None,
+) -> pd.DataFrame:
+    """
+    Compare three equity blend methods side-by-side: Sharpe, MDD, TO.
+
+    Methods
+    -------
+    Rolling OLS MSRR   252-day rolling window, no regularisation
+    Rolling Ridge MSRR same rolling window with L2 penalty (lam=ridge_lam)
+    Static Ridge MSRR  IS-fit once with ridge, constant weights — production blend
+
+    Daily frequency; Sharpe annualised with √252.
+    MDD at vol_target wealth scaling.
+    TO = annualised one-way position turnover from run_backtest.
+
+    Returns
+    -------
+    pd.DataFrame with columns [Method, Period, Sharpe, MDD, TO].
+    """
+    from core.backtest import run_backtest
+    from core.performance import sharpe_ratio, mdd_vol_scaled
+
+    positions = load_signal_positions(signals_dir=signals_dir)
+    vf_rebal  = set(load_rebal_dates(signals_dir=signals_dir))
+    returns   = load_eq_returns_panel(signals_dir=signals_dir)
+
+    ret_is  = returns.loc[returns.index <= is_end]
+    ret_oos = returns.loc[returns.index >= oos_start]
+
+    pos_is   = {k: v.loc[v.index <= is_end] for k, v in positions.items()}
+    F_is_raw = build_managed_returns(pos_is, ret_is)
+    sigma    = signal_vol(F_is_raw)
+
+    # Normalise managed returns with IS sigma (no lookahead for OOS)
+    F_full_raw = build_managed_returns(positions, returns)
+    F_is       = normalise_to_target(F_is_raw, sigma)
+    F_full     = normalise_to_target(F_full_raw, sigma)
+
+    all_idx  = sorted(set.union(*(set(p.index)   for p in positions.values())))
+    all_cols = sorted(set.union(*(set(p.columns) for p in positions.values())))
+
+    def _build_rolling_combined(w_df: pd.DataFrame) -> pd.DataFrame:
+        """Convert time-varying blend weights (normalised managed-return space) to combined positions."""
+        l1 = w_df.abs().sum(axis=1).replace(0.0, np.nan)
+        w_norm = w_df.div(l1, axis=0)
+        scale  = (vol_target / sigma).reindex(w_norm.columns).fillna(0.0)
+        w_pos  = w_norm.mul(scale, axis=1)
+        w_full = w_pos.reindex(all_idx).ffill().fillna(0.0)
+        combined = pd.DataFrame(0.0, index=all_idx, columns=all_cols)
+        for k in w_df.columns:
+            if k not in positions:
+                continue
+            p = positions[k].reindex(index=all_idx, columns=all_cols).fillna(0.0)
+            combined = combined.add(p.mul(w_full[k], axis=0))
+        return combined
+
+    # Static Ridge (production)
+    bw_static       = msrr_ridge(F_is, lam=ridge_lam)
+    pw_static       = to_position_weights(bw_static, sigma, target=vol_target)
+    combined_static = combine_signals(positions, pw_static)
+
+    # Rolling OLS
+    w_ols        = RollingMSRR(penalty="ols", lookback=lookback, min_obs=min_obs)._roll(F_full)
+    combined_ols = _build_rolling_combined(w_ols)
+
+    # Rolling Ridge
+    w_roll_ridge   = RollingMSRR(penalty="ridge", lam=ridge_lam, lookback=lookback, min_obs=min_obs)._roll(F_full)
+    combined_ridge = _build_rolling_combined(w_roll_ridge)
+
+    methods = [
+        ("Rolling OLS",   combined_ols),
+        ("Rolling Ridge", combined_ridge),
+        ("Static Ridge",  combined_static),
+    ]
+
+    records = []
+    for method_name, combined in methods:
+        def _sig_fn(date, _c=combined):
+            avail = _c.index[_c.index <= date]
+            if avail.empty:
+                return pd.Series(dtype=float)
+            return _c.loc[avail[-1]]
+
+        bt_is  = run_backtest(ret_is,  _sig_fn, rebalance_dates=vf_rebal, transaction_cost_bps=0.0)
+        bt_oos = run_backtest(ret_oos, _sig_fn, rebalance_dates=vf_rebal, transaction_cost_bps=0.0)
+
+        for period, bt in [("IS", bt_is), ("OOS", bt_oos)]:
+            records.append({
+                "Method":  method_name,
+                "Period":  period,
+                "Sharpe":  sharpe_ratio(bt["daily_return"]),
+                "MDD":     mdd_vol_scaled(bt["daily_return"]) * 100,
+                "TO":      float(bt["turnover"].mean() * 252),
+            })
+
+    df = pd.DataFrame(records)
+
+    W = 72
+    print("=" * W)
+    print(f"  EQUITIES BLEND COMPARISON  (vol target={vol_target*100:.0f}%, λ_ridge={ridge_lam})")
+    print("=" * W)
+    print(f"  {'Method':<20}  {'Period':<6}  {'Sharpe':>7}  {'MDD':>8}  {'TO':>7}")
+    print("  " + "─" * (W - 2))
+    prev = None
+    for _, row in df.iterrows():
+        if prev is not None and row["Method"] != prev:
+            print("  " + "─" * (W - 2))
+        prev = row["Method"]
+        sr  = f"{row['Sharpe']:+.2f}" if np.isfinite(row["Sharpe"]) else "   n/a"
+        mdd = f"{row['MDD']:.1f}%"    if np.isfinite(row["MDD"])    else "    n/a"
+        to  = f"{row['TO']:.2f}x"     if np.isfinite(row["TO"])     else "   n/a"
+        print(f"  {row['Method']:<20}  {row['Period']:<6}  {sr:>7}  {mdd:>8}  {to:>7}")
+    print("=" * W)
+
+    bw_norm = bw_static.weights / bw_static.weights.abs().sum()
+    print(f"\n  Blend weights (Static Ridge IS-fit, λ={ridge_lam})")
+    print("  " + "─" * 60)
+    sigs = list(bw_norm.index)
+    print("  " + "  ".join(f"{s:>14}" for s in sigs))
+    print("  " + "─" * 60)
+    print("  " + "  ".join(f"{bw_norm[s]:>+13.1%}" for s in sigs))
+    print("  " + "─" * 60)
+
+    return df
+
+
 def tc_sweep_eq(
     tc_bps_list: list = (0.25, 1.0, 2.0),
     is_end: str = "2020-12-31",

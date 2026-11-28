@@ -69,7 +69,7 @@ def refresh_asset_tc():
 
 
 def refresh_signal_metrics():
-    print("[5/5] signal metrics …")
+    print("[5/8] signal metrics …")
     import contextlib, io as _io
     from core.signal_metrics import run_signal_metrics
     buf = _io.StringIO()
@@ -81,10 +81,40 @@ def refresh_signal_metrics():
     print("      done.")
 
 
+def refresh_comm_blend():
+    print("[6/8] commodities blend comparison …")
+    from commodities.blend import compare_blend_methods
+    df, txt = _capture(compare_blend_methods)
+    (CACHE / "comm_blend_comparison.csv").write_text(df.to_csv(index=False))
+    (CACHE / "comm_blend_comparison.txt").write_text(HEADER + "\n" + txt)
+    print("      done.")
+
+
+def refresh_fx_blend():
+    print("[7/8] FX blend comparison …")
+    from fx.blend import compare_blend_methods
+    df, txt = _capture(compare_blend_methods)
+    (CACHE / "fx_blend_comparison.csv").write_text(df.to_csv(index=False))
+    (CACHE / "fx_blend_comparison.txt").write_text(HEADER + "\n" + txt)
+    print("      done.")
+
+
+def refresh_eq_blend():
+    print("[8/8] equities blend comparison …")
+    from equities.blend import compare_blend_methods
+    df, txt = _capture(compare_blend_methods)
+    (CACHE / "eq_blend_comparison.csv").write_text(df.to_csv(index=False))
+    (CACHE / "eq_blend_comparison.txt").write_text(HEADER + "\n" + txt)
+    print("      done.")
+
+
 if __name__ == "__main__":
     refresh_rates_blend()
     refresh_rates_tc()
     refresh_asset_blend()
     refresh_asset_tc()
     refresh_signal_metrics()
+    refresh_comm_blend()
+    refresh_fx_blend()
+    refresh_eq_blend()
     print("\nAll cache files refreshed.")
