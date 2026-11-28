@@ -68,9 +68,23 @@ def refresh_asset_tc():
     print("      done.")
 
 
+def refresh_signal_metrics():
+    print("[5/5] signal metrics …")
+    import contextlib, io as _io
+    from core.signal_metrics import run_signal_metrics
+    buf = _io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        df = run_signal_metrics(verbose=True)
+    txt = buf.getvalue()
+    (CACHE / "signal_metrics.csv").write_text(df.reset_index().to_csv(index=False))
+    (CACHE / "signal_metrics_report.txt").write_text(HEADER + "\n" + txt)
+    print("      done.")
+
+
 if __name__ == "__main__":
     refresh_rates_blend()
     refresh_rates_tc()
     refresh_asset_blend()
     refresh_asset_tc()
+    refresh_signal_metrics()
     print("\nAll cache files refreshed.")

@@ -8,7 +8,7 @@ Cross-market blend (within each signal):
     All signals     Inverse-vol weights (IS σ, frozen)
 
 Signal-level blend (across the three signals):
-    Rolling Ridge MSRR (walk-forward, lookback=252d)
+    Static Ridge MSRR (IS-fit once, constant weights applied to full period)
 
 Pipeline:
     rates/signals/*_pnl.parquet  →  load_managed_returns()  →  F (T × 3)
@@ -348,13 +348,7 @@ def fit_rolling_ridge(
     min_obs: int = 63,
     lam: float = 0.01,
 ) -> "RollingMSRR":
-    """
-    Build the production rolling Ridge blend model.
-
-    Refit Ridge MSRR weights at each step using the last `lookback` trading days.
-    Call model._roll(F_norm) on vol-normalised managed returns to get the
-    time-varying weight DataFrame (T × K), then pass to rolling_combined_return().
-    """
+    """Build a rolling Ridge MSRR model (research / comparison use only)."""
     return RollingMSRR(penalty="ridge", lam=lam, lookback=lookback, min_obs=min_obs)
 
 
@@ -376,19 +370,17 @@ def vol_normalise(
 
 def run_blend(
     signals_dir: Optional[str | Path] = None,
-    lookback: int = 252,
-    min_obs: int = 63,
 ) -> dict:
     """
-    Canonical rates blend pipeline (rolling ridge).
+    Canonical rates blend pipeline (static ridge).
 
-    Loads managed returns, vol-normalises using IS σ, runs rolling ridge on the
-    full timeline (IS + OOS) so the OOS window always has access to the IS tail.
+    Loads managed returns, vol-normalises using IS σ, fits a static Ridge MSRR
+    on the IS window, and broadcasts constant weights to the full IS + OOS timeline.
 
     Returns
     -------
     dict with keys:
-        weights     pd.DataFrame of time-varying blend weights (T_full × K)
+        weights     pd.DataFrame of constant blend weights broadcast to full timeline (T_full × K)
         F_is        vol-normalised IS managed returns (T_is × K)
         F_oos       vol-normalised OOS managed returns (T_oos × K)
         r_is        combined IS return series
@@ -401,11 +393,13 @@ def run_blend(
     F_is, F_oos = vol_normalise(F_is_raw, F_oos_raw)
     F_full = pd.concat([F_is, F_oos]).sort_index()
 
-    model   = fit_rolling_ridge(lookback=lookback, min_obs=min_obs)
-    weights_raw = model._roll(F_full)
-    # L1-normalise rows so weights reflect actual portfolio allocations
-    _norm   = weights_raw.abs().sum(axis=1).replace(0.0, np.nan)
-    weights = weights_raw.div(_norm, axis=0)
+    bw  = msrr_ridge(F_is, lam=0.01)
+    w_s = bw.weights / bw.weights.abs().sum()
+    weights = pd.DataFrame(
+        np.tile(w_s.reindex(F_full.columns).values, (len(F_full), 1)),
+        index=F_full.index,
+        columns=F_full.columns,
+    )
 
     w_is  = weights.reindex(F_is.index)
     w_oos = weights.reindex(F_oos.index)
@@ -423,13 +417,11 @@ def run_rates_blend(
     markets: list[str] | None = None,
     start: str | None = None,
     end: str | None = None,
-    lookback: int = 252,
-    min_obs: int = 63,
     rebuild_signals: bool = False,
     verbose: bool = True,
 ) -> dict:
     """
-    Full rates pipeline: build signals → rolling OLS blend.
+    Full rates pipeline: build signals → static Ridge blend.
 
     Step 1 — Signal pipeline (rates/production/run.py):
         Fetches OIS curves, computes momentum, carry and mean_reversion PnL
@@ -438,21 +430,19 @@ def run_rates_blend(
 
     Step 2 — Blend (rates/blend.run_blend):
         Loads the three PnL parquets, vol-normalises to unit annual vol using
-        IS σ, runs rolling ridge on the full timeline.
+        IS σ, fits static Ridge MSRR on the IS window, applies constant weights.
 
     Parameters
     ----------
     markets         OIS markets to include (default: all 11).
     start / end     Date range for the signal pipeline (default: full history).
-    lookback        Rolling window in trading days (default 252 = 1 year).
-    min_obs         Minimum observations before first weight estimate (default 63).
     rebuild_signals Force re-run of the signal pipeline even if parquets exist.
     verbose         Print progress from the signal pipeline.
 
     Returns
     -------
     dict with keys:
-        weights     pd.DataFrame of time-varying blend weights (T_full × K)
+        weights     pd.DataFrame of constant blend weights broadcast to full timeline (T_full × K)
         F_is        vol-normalised IS managed returns (T_is × 3)
         F_oos       vol-normalised OOS managed returns (T_oos × 3)
         r_is        combined IS return series
@@ -474,7 +464,7 @@ def run_rates_blend(
     elif verbose:
         print("Signal parquets found — skipping rebuild. Pass rebuild_signals=True to refresh.")
 
-    return run_blend(lookback=lookback, min_obs=min_obs)
+    return run_blend()
 
 
 def tc_sweep_rates(
@@ -482,15 +472,13 @@ def tc_sweep_rates(
     signals_dir: Optional[str | Path] = None,
     is_end: str = IS_END,
     oos_start: str = OOS_START,
-    lookback: int = 252,
-    min_obs: int = 63,
     vol_target: float = 0.10,
     _collect_returns: bool = False,
 ) -> "pd.DataFrame | tuple[pd.DataFrame, pd.DataFrame]":
     """
     TC sensitivity sweep for the rates blend, with market-specific half-spreads.
 
-    Fixed weights: the rolling Ridge is fit ONCE on TC-free signals; only the TC
+    Fixed weights: static Ridge MSRR is fit ONCE on TC-free IS signals; only the TC
     deduction changes across scenarios, so Sharpe decreases monotonically with
     higher TC (pure cost impact).
 
@@ -654,7 +642,7 @@ def tc_sweep_rates(
             return weighted_sum / w_avail_sum.replace(0.0, np.nan)
         return pnl_df[common_mkts].sum(axis=1, min_count=1)
 
-    # ── TC-free baseline: fit Rolling Ridge ONCE for fixed-weight method ──────
+    # ── TC-free baseline: fit Static Ridge ONCE on IS for fixed-weight method ──
     F_free = pd.DataFrame(
         {sig: _apply_mkt_weights(pnl_frames[sig], sig) for sig in pnl_frames}
     ).dropna(how="any").sort_index()
@@ -665,9 +653,13 @@ def tc_sweep_rates(
     sigma_free = F_free_is.std() * np.sqrt(252) / SIGNAL_VOL_TARGET
     sigma_free = sigma_free.replace(0.0, np.nan)
     F_free_full = pd.concat([F_free_is_n, F_free_oos_n]).sort_index()
-    w_raw_free  = RollingMSRR(penalty="ridge", lookback=lookback, min_obs=min_obs)._roll(F_free_full)
-    norm_free   = w_raw_free.abs().sum(axis=1).replace(0.0, np.nan)
-    w_fixed     = w_raw_free.div(norm_free, axis=0)   # time-varying but TC-free
+    bw_free  = msrr_ridge(F_free_is_n, lam=0.01)
+    _w_s     = bw_free.weights / bw_free.weights.abs().sum()
+    w_fixed  = pd.DataFrame(
+        np.tile(_w_s.reindex(F_free_full.columns).values, (len(F_free_full), 1)),
+        index=F_free_full.index,
+        columns=F_free_full.columns,
+    )
 
     # ── Sweep ─────────────────────────────────────────────────────────────────
     records = []
@@ -684,7 +676,7 @@ def tc_sweep_rates(
             cost_blend[sig] = _apply_mkt_weights(cdf, sig)
         C_tc = pd.DataFrame(cost_blend).reindex(F_free.index).fillna(0.0)
 
-        if len(F_free_is) < min_obs or len(F_free_oos) < 30:
+        if len(F_free_is) < 63 or len(F_free_oos) < 30:
             continue
 
         # ── Method 1: Fixed weights — TC-free Ridge, only deduct cost ─────────
@@ -1080,8 +1072,6 @@ def run_rates_tc(
     signals_dir: Optional[str | Path] = None,
     is_end: str = IS_END,
     oos_start: str = OOS_START,
-    lookback: int = 252,
-    min_obs: int = 63,
     vol_target: float = 0.10,
 ) -> dict:
     """
@@ -1103,8 +1093,6 @@ def run_rates_tc(
         signals_dir=signals_dir,
         is_end=is_end,
         oos_start=oos_start,
-        lookback=lookback,
-        min_obs=min_obs,
         vol_target=vol_target,
         _collect_returns=True,
     )
@@ -1113,30 +1101,26 @@ def run_rates_tc(
 
 def run_rates_prod(
     signals_dir: Optional[str | Path] = None,
-    lookback: int = 252,
-    min_obs: int = 63,
     print_results: bool = True,
     vol_target: float = 0.10,
 ) -> pd.Series:
     """
     Production rates pipeline: blend signals, report metrics, return returns.
 
-    Runs the rolling ridge blend on all three production signals (momentum,
+    Runs the static Ridge blend on all three production signals (momentum,
     carry, mean_reversion), prints an IS / OOS summary table (Sharpe, MDD,
     position-level turnover), and returns the full combined daily return series.
 
     Parameters
     ----------
     signals_dir     Override the default rates/signals/ directory.
-    lookback        Rolling OLS window in trading days (default 252).
-    min_obs         Minimum observations before first blend weight (default 63).
     print_results   Print the summary table (default True).
 
     Returns
     -------
     pd.Series of daily combined portfolio returns (IS + OOS concatenated).
     """
-    result = run_blend(signals_dir=signals_dir, lookback=lookback, min_obs=min_obs)
+    result = run_blend(signals_dir=signals_dir)
 
     r_is   = result["r_is"]
     r_oos  = result["r_oos"]
@@ -1241,7 +1225,7 @@ def run_rates_prod(
 
     W = 68
     print("=" * W)
-    print(f"  RATES PRODUCTION  (rolling Ridge MSRR, lookback=252d, vol target={vol_target*100:.0f}%)")
+    print(f"  RATES PRODUCTION  (static Ridge MSRR, IS-fit, vol target={vol_target*100:.0f}%)")
     print("=" * W)
     print(f"  {'Period':<42}  {'Sharpe':>7}  {'MDD':>8}  {'TO':>7}")
     print("  " + "─" * (W - 2))
@@ -1256,7 +1240,7 @@ def run_rates_prod(
 
     names = list(F_is.columns)
     col_w = 16
-    print(f"\n  Avg blend weights  (rolling Ridge)")
+    print(f"\n  Blend weights  (static Ridge, IS-fit)")
     print("  " + "─" * (22 + col_w * len(names)))
     print(f"  {'Period':<20}" + "".join(f"  {s:>{col_w}}" for s in names))
     print("  " + "─" * (22 + col_w * len(names)))

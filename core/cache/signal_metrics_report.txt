@@ -4,7 +4,7 @@ IS <= 2020-12-31  |  OOS >= 2021-01-01  |  10% vol target
 Loading rates …
 
 ============================================================================
-  RATES  —  rolling Ridge MSRR  (daily)
+  RATES  —  static Ridge MSRR  (daily)
   IS ≤ 2020-12-31   |   OOS ≥ 2021-01-01   |   MDD at 10% vol
 ============================================================================
   Signal                            IS SR    IS MDD   OOS SR   OOS MDD
@@ -12,7 +12,7 @@ Loading rates …
   momentum                          +1.83    -15.4%    +2.02    -11.0%
   carry                             +0.55    -20.5%    -0.66    -38.6%
   mean_reversion                    +3.33     -9.4%    +1.76     -7.6%
-  combined [composite]              +3.77     -9.6%    +2.55     -8.9%
+  combined [composite]              +4.04     -8.5%    +2.66    -11.0%
 ============================================================================
 Loading fx …
 
